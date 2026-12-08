@@ -2,6 +2,7 @@ import { useState, useRef, useCallback } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useToast } from "@/hooks/use-toast";
@@ -13,8 +14,10 @@ interface FieldOption { id: string; label: string; }
 interface PreviewResult {
   headers: string[];
   mapping: Record<string, string>;   // header → fieldId
+  rows: Record<string, unknown>[];   // all rows, for row selection
   sampleRows: Record<string, unknown>[];
   totalRows: number;
+  rowsCapped: boolean;
   fields: FieldOption[];
 }
 interface ExecuteResult { created: number; errors: string[]; }
@@ -39,6 +42,47 @@ type AnyPreview =
   | { kind: "vcf"; data: VcfPreviewResult };
 
 const isVcfFile = (file: File | null) => !!file && /\.vcf$/i.test(file.name);
+
+// ── Row selection (shared by CSV + vCard review steps) ───────────────────────
+// All rows start selected; the user unchecks the ones to skip. `null` means
+// "everything selected" so the server keeps its default-all behaviour.
+function useRowSelection(total: number) {
+  const [deselected, setDeselected] = useState<Set<number>>(new Set());
+  const isSelected = (i: number) => !deselected.has(i);
+  const toggle = (i: number) =>
+    setDeselected(prev => {
+      const next = new Set(prev);
+      if (next.has(i)) next.delete(i); else next.add(i);
+      return next;
+    });
+  const selectAll = () => setDeselected(new Set());
+  const selectNone = () => setDeselected(new Set(Array.from({ length: total }, (_, i) => i)));
+  const selectedCount = total - deselected.size;
+  /** Indices to send, or null when every row is selected (server default). */
+  const payload = deselected.size === 0 ? null : Array.from({ length: total }, (_, i) => i).filter(i => !deselected.has(i));
+  return { isSelected, toggle, selectAll, selectNone, selectedCount, payload, total };
+}
+
+/** Small checkbox list header with select all / none controls. */
+function SelectionHeader({ count, total, selectAll, selectNone }: { count: number; total: number; selectAll: () => void; selectNone: () => void }) {
+  return (
+    <div className="flex items-center justify-between px-4 py-2.5 bg-muted/40 border-b">
+      <Checkbox
+        checked={count === total ? true : count === 0 ? false : "indeterminate"}
+        onCheckedChange={(v) => (v ? selectAll() : selectNone())}
+        aria-label={count === total ? "Deselect all rows" : "Select all rows"}
+        data-testid="checkbox-select-all"
+        className="mr-3"
+      />
+      <span className="text-sm font-medium">
+        {count === total
+          ? `All ${total} contact${total !== 1 ? "s" : ""} selected`
+          : `${count} of ${total} selected`}
+      </span>
+      <span className="text-xs text-muted-foreground">Unchecked contacts will not be imported</span>
+    </div>
+  );
+}
 
 // ── Step indicators ───────────────────────────────────────────────────────────
 const CSV_STEPS = ["Upload file", "Map columns", "Import"];
@@ -172,6 +216,8 @@ function MapStep({
   onBack: () => void;
 }) {
   const [mapping, setMapping] = useState<Record<string, string>>(preview.mapping);
+  const rows = preview.rows ?? preview.sampleRows;
+  const sel = useRowSelection(preview.totalRows);
   const { toast } = useToast();
 
   const executeMutation = useMutation({
@@ -179,6 +225,7 @@ function MapStep({
       const form = new FormData();
       form.append("file", file);
       form.append("mapping", JSON.stringify(mapping));
+      if (sel.payload) form.append("selected", JSON.stringify(sel.payload));
       const res = await fetch("/api/import/execute", { method: "POST", body: form });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -272,6 +319,42 @@ function MapStep({
         </table>
       </div>
 
+      {/* Row selection — every row is imported unless unchecked here */}
+      <div className="rounded-xl border overflow-hidden">
+        <SelectionHeader count={sel.selectedCount} total={sel.total} selectAll={sel.selectAll} selectNone={sel.selectNone} />
+        <div className="max-h-64 overflow-y-auto">
+          <table className="w-full text-sm">
+            <tbody>
+              {rows.map((row, i) => {
+                const name = String([
+                  row["First Name"] ?? row["firstName"] ?? row["Full Name"] ?? row["fullName"],
+                  row["Last Name"] ?? row["lastName"],
+                ].filter(v => v != null && v !== "").join(" ")) || String(row["Email"] ?? row["email"] ?? "") || `Row ${i + 1}`;
+                return (
+                  <tr key={i} className={cn("border-b last:border-0", !sel.isSelected(i) ? "opacity-40" : "")}>
+                    <td className="px-4 py-1.5 w-10">
+                      <Checkbox
+                        checked={sel.isSelected(i)}
+                        onCheckedChange={() => sel.toggle(i)}
+                        aria-label={`Select ${name}`}
+                        data-testid={`checkbox-row-${i}`}
+                      />
+                    </td>
+                    <td className="px-4 py-1.5 text-xs text-muted-foreground w-10">{i + 1}</td>
+                    <td className="px-4 py-1.5 font-medium truncate" title={name}>{name}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        {preview.rowsCapped && (
+          <p className="px-4 py-2 text-xs text-muted-foreground border-t bg-muted/20">
+            Showing the first 5,000 of {preview.totalRows} rows — all rows are still imported unless deselected.
+          </p>
+        )}
+      </div>
+
       {/* Sample preview */}
       {preview.sampleRows.length > 0 && (
         <details className="rounded-xl border">
@@ -309,12 +392,12 @@ function MapStep({
         </Button>
         <Button
           onClick={() => executeMutation.mutate()}
-          disabled={executeMutation.isPending}
+          disabled={executeMutation.isPending || sel.selectedCount === 0}
           data-testid="button-import-confirm"
         >
           {executeMutation.isPending
             ? <><RefreshCw size={14} className="mr-2 animate-spin" /> Importing…</>
-            : <><Upload size={14} className="mr-2" /> Import {preview.totalRows} contacts</>
+            : <><Upload size={14} className="mr-2" /> Import {sel.selectedCount} contact{sel.selectedCount !== 1 ? "s" : ""}</>
           }
         </Button>
       </div>
@@ -331,12 +414,14 @@ function VcfReviewStep({
   onConfirmed: (result: ExecuteResult) => void;
   onBack: () => void;
 }) {
+  const sel = useRowSelection(preview.total);
   const { toast } = useToast();
 
   const executeMutation = useMutation({
     mutationFn: async () => {
       const form = new FormData();
       form.append("file", file);
+      if (sel.payload) form.append("selected", JSON.stringify(sel.payload));
       const res = await fetch("/api/import/vcf/execute", { method: "POST", body: form });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -359,6 +444,7 @@ function VcfReviewStep({
       </p>
 
       <div className="rounded-xl border overflow-hidden">
+        <SelectionHeader count={sel.selectedCount} total={sel.total} selectAll={sel.selectAll} selectNone={sel.selectNone} />
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b bg-muted/40">
@@ -376,8 +462,19 @@ function VcfReviewStep({
                 c.hasPhoto ? "📷" : null,
               ].filter(Boolean).join(" · ");
               return (
-                <tr key={i} className="border-b last:border-0">
-                  <td className="px-4 py-2.5 font-medium">{c.firstName} {c.lastName}</td>
+                <tr key={i} className={cn("border-b last:border-0", !sel.isSelected(i) ? "opacity-40" : "")}>
+                  <td className="px-4 py-2.5">
+                    <div className="flex items-center gap-3">
+                      <Checkbox
+                        checked={sel.isSelected(i)}
+                        onCheckedChange={() => sel.toggle(i)}
+                        aria-label={`Select ${c.firstName} ${c.lastName}`}
+                        data-testid={`checkbox-vcf-row-${i}`}
+                        className="shrink-0"
+                      />
+                      <span className="font-medium">{c.firstName} {c.lastName}</span>
+                    </div>
+                  </td>
                   <td className="px-4 py-2.5 text-muted-foreground text-xs">
                     {[methods, extras].filter(Boolean).join(" · ") || "—"}
                   </td>
@@ -409,12 +506,12 @@ function VcfReviewStep({
         </Button>
         <Button
           onClick={() => executeMutation.mutate()}
-          disabled={executeMutation.isPending || preview.total === 0}
+          disabled={executeMutation.isPending || sel.selectedCount === 0}
           data-testid="button-import-confirm"
         >
           {executeMutation.isPending
             ? <><RefreshCw size={14} className="mr-2 animate-spin" /> Importing…</>
-            : <><Upload size={14} className="mr-2" /> Import {preview.total} contacts</>
+            : <><Upload size={14} className="mr-2" /> Import {sel.selectedCount} contact{sel.selectedCount !== 1 ? "s" : ""}</>
           }
         </Button>
       </div>

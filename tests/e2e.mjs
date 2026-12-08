@@ -214,6 +214,47 @@ test("bulk import: preview then execute a CSV", async () => {
   assert.ok(list.some((c) => c.firstName === "Marie"), "imported contact not found");
 });
 
+// ── Row selection (CSV + vCard) ──────────────────────────────────────────────
+test("csv import honours selected rows (default: all)", async () => {
+  const csv = "First Name,Last Name,Email\nAda,Lovelace,ada@example.com\nUrsula,Skipper,ursula@example.com\nAlan,Turing,alan@example.com\n";
+  const fd = new FormData();
+  fd.append("file", new Blob([csv]), "contacts.csv");
+  fd.append("mapping", JSON.stringify({ "First Name": "firstName", "Last Name": "lastName", "Email": "email" }));
+  // Deselect row 1 (Ursula) → import rows 0 and 2
+  fd.append("selected", JSON.stringify([0, 2]));
+
+  const exec = await fetch(`${BASE}/api/import/execute`, { method: "POST", body: fd });
+  assert.equal(exec.status, 200);
+  const r = await json(exec);
+  assert.equal(r.created, 2, `expected 2 created, got ${JSON.stringify(r)}`);
+
+  const list = await json(await fetch(`${BASE}/api/contacts`));
+  assert.ok(list.some((c) => c.firstName === "Ada"), "row 0 should be imported");
+  assert.ok(list.some((c) => c.firstName === "Alan"), "row 2 should be imported");
+  assert.ok(!list.some((c) => c.firstName === "Ursula"), "deselected row must not be imported");
+});
+
+test("vcf import honours selected cards (default: all)", async () => {
+  const vcf = [
+    "BEGIN:VCARD", "VERSION:3.0", "FN:Marie Curie", "N:Curie;Marie;;;", "EMAIL:marie@example.com", "END:VCARD",
+    "BEGIN:VCARD", "VERSION:3.0", "FN:Nikola Tesla", "N:Tesla;Nikola;;;", "EMAIL:nikola@example.com", "END:VCARD",
+    "BEGIN:VCARD", "VERSION:3.0", "FN:George Boole", "N:Boole;George;;;", "EMAIL:george@example.com", "END:VCARD",
+  ].join("\n");
+  const fd = new FormData();
+  fd.append("file", new Blob([vcf]), "cards.vcf");
+  fd.append("selected", JSON.stringify([0, 1])); // skip George
+
+  const exec = await fetch(`${BASE}/api/import/vcf/execute`, { method: "POST", body: fd });
+  assert.equal(exec.status, 200);
+  const r = await json(exec);
+  assert.equal(r.created, 2, `expected 2 created, got ${JSON.stringify(r)}`);
+
+  const list = await json(await fetch(`${BASE}/api/contacts`));
+  assert.ok(list.some((c) => c.firstName === "Marie"), "card 0 should be imported");
+  assert.ok(list.some((c) => c.firstName === "Nikola"), "card 1 should be imported");
+  assert.ok(!list.some((c) => c.firstName === "George"), "deselected card must not be imported");
+});
+
 // ── vCard (.vcf) import ─────────────────────────────────────────────────────
 // Fixture mirrors what iOS/macOS/Google Contacts export: vCard 3.0 with typed
 // multi-value TELs, folded lines, escapes, base64 photo, one vCard 4.0 card,
