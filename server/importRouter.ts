@@ -214,6 +214,26 @@ function parseFile(buffer: Buffer, mimetype: string): { headers: string[]; rows:
   return { headers, rows };
 }
 
+// ── Row selection ─────────────────────────────────────────────────────────────
+// The import preview/execute pair lets the user deselect specific rows. The
+// server always re-parses the uploaded file (never trusts preview state), so
+// "selected" is an array of 0-based row indices. Default (absent): all rows.
+function parseSelected(raw: unknown, total: number): number[] | null {
+  if (raw == null || raw === "") return null;
+  let arr: unknown;
+  if (typeof raw === "string") {
+    try { arr = JSON.parse(raw); } catch { return null; }
+  } else {
+    arr = raw;
+  }
+  if (!Array.isArray(arr)) return null;
+  const idx = Array.from(new Set(arr.map(n => Number(n))))
+    .filter(n => Number.isInteger(n) && n >= 0 && n < total)
+    .sort((a, b) => a - b);
+  // All selected → treat as default; nothing selected → empty array (import 0)
+  return idx.length === total ? null : idx;
+}
+
 // ── POST /api/import/preview ──────────────────────────────────────────────────
 importRouter.post("/preview", upload.single("file"), (req, res) => {
   try {
@@ -225,12 +245,15 @@ importRouter.post("/preview", upload.single("file"), (req, res) => {
     const mapping: Record<string, FieldId> = {};
     for (const h of headers) mapping[h] = suggestField(h);
 
-    // Return headers, mapping, and up to 5 preview rows
+    // Return headers, mapping, all rows (for row selection), and 5 sample rows
+    const MAX_PREVIEW_ROWS = 5000;
     res.json({
       headers,
       mapping,
-      sampleRows: rows.slice(0, 5),
+      rows: rows.slice(0, MAX_PREVIEW_ROWS),
       totalRows: rows.length,
+      rowsCapped: rows.length > MAX_PREVIEW_ROWS,
+      sampleRows: rows.slice(0, 5),
       fields: CONTACT_FIELDS.map(f => ({ id: f.id, label: f.label })),
     });
   } catch (e) {
@@ -246,10 +269,14 @@ importRouter.post("/execute", upload.single("file"), (req, res) => {
     const mapping: Record<string, FieldId> = JSON.parse(req.body.mapping ?? "{}");
     const { rows } = parseFile(req.file.buffer, req.file.mimetype);
 
+    // Optional row selection from the review step — default: all rows
+    const selected = parseSelected(req.body.selected, rows.length);
+
     let created = 0;
     const errors: string[] = [];
 
     for (let i = 0; i < rows.length; i++) {
+      if (selected && !selected.includes(i)) continue;
       try {
         const row = rows[i];
 
@@ -367,14 +394,19 @@ importRouter.post("/vcf/execute", upload.single("file"), (req, res) => {
     // Re-parse server-side — never trust client-side preview state
     const { cards, errors } = parseVcf(req.file.buffer.toString("utf8"));
 
+    // Optional card selection from the review step — default: all cards
+    const selected = parseSelected(req.body.selected, cards.length);
+
     let created = 0;
-    for (const card of cards) {
+    for (let i = 0; i < cards.length; i++) {
+      if (selected && !selected.includes(i)) continue;
+      const card = cards[i];
       try {
         const contact = createContactFromCard(card);
         finishImportedContact(contact);
         created++;
       } catch (e) {
-        errors.push(`Card ${created + errors.length + 1} (${card.firstName} ${card.lastName}): ${String(e)}`);
+        errors.push(`Card ${i + 1} (${card.firstName} ${card.lastName}): ${String(e)}`);
       }
     }
 
